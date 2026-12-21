@@ -163,8 +163,11 @@ actions:
           x-observe-env: prod
 ```
 
-插件会为 `serve` 生成对应配置，并对 `public` 目录下的所有响应追加这些 header。
-当 `debug: true` 时，还会自动注入 `x-website-fc-serve-version: <当前插件版本>`，便于快速定位线上静态服务版本。
+插件将 `args.headers` 作为站点的默认响应头。开启 `debug: true` 后，插件还会添加 `x-website-fc-serve-version` 响应头，值为当前插件版本。
+
+如果静态资源目录已有 `serve.json`，插件只在部署副本中合并响应头，保留原有路由、重定向及响应头规则的顺序。对于同名响应头（忽略大小写），匹配当前路径的 `serve.json` 规则优先于 `args.headers`，`args.headers` 优先于调试模式提供的默认值。
+
+没有响应头需要添加时，插件会原样保留 `serve.json`。需要合并时，如果文件无法解析，部署会报错并保留原文件。
 
 ```yaml
 actions:

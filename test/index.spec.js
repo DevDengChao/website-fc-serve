@@ -33,7 +33,6 @@ function expectedOutputDir(code, cwd, funcName) {
   return path.join(expectedCodeDir(code, cwd, funcName), "public");
 }
 
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 const expectedServeCommand = ["./node_modules/.bin/serve"];
 const expectedServeArgs = ["public", "-l", "tcp://0.0.0.0:9000"];
 const expectedServeArgsWithFallback = [
@@ -726,19 +725,6 @@ test("should throw error for invalid headers argument", async function () {
   );
 });
 
-const runCommand = (command, args, options) =>
-  new Promise((resolve, reject) => {
-    const child = spawn(command, args, { ...options, shell: true });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      reject(new Error(`${command} exited with code ${code}`));
-    });
-  });
-
 const httpGet = (url) =>
   new Promise((resolve, reject) => {
     const req = http.get(url, (res) => {
@@ -808,34 +794,35 @@ const stopProcess = async (child, timeoutMs) => {
   }
 };
 
-const startServe = async () => {
+const startServe = async (code = exampleDist, args = {}) => {
   const result = await subject(
     {
       cwd: exampleDir,
       props: {
-        code: exampleDist,
+        code,
         region: "cn-hangzhou",
       },
     },
-    {},
+    args,
   );
 
   const codeDir = result.props.code;
-
-  await runCommand(npmCommand, ["install", "--no-audit", "--no-fund"], {
-    cwd: codeDir,
-    stdio: "inherit",
-  });
 
   const serveArgs = result.props.customRuntimeConfig.args;
   const serveBin = path.join(codeDir, "node_modules", ".bin", "serve");
   const serverProcess = spawn(serveBin, serveArgs, {
     cwd: codeDir,
     stdio: "inherit",
-    shell: true,
+    // Only Windows needs a shell for the .cmd shim. On Unix kill serve directly.
+    shell: process.platform === "win32",
   });
 
-  await waitForServer("http://localhost:9000", 30000);
+  try {
+    await waitForServer("http://localhost:9000", 30000);
+  } catch (error) {
+    await stopProcess(serverProcess, 5000);
+    throw error;
+  }
   return { serverProcess, codeDir };
 };
 
@@ -876,4 +863,162 @@ test("redirect from .html to clean URL should preserve query parameters", async 
     fs.unlinkSync(testHtmlPath);
     await stopProcess(serverProcess, 5000);
   }
+});
+
+describe("existing serve.json", () => {
+  let site, sourcePath, deployedPath;
+
+  beforeAll(() => {
+    const tempDir = path.join(__dirname, "../.tmp");
+    fs.mkdirSync(tempDir, { recursive: true });
+    site = fs.mkdtempSync(path.join(tempDir, "serve-"));
+    fs.cpSync(exampleDist, site, { recursive: true });
+    sourcePath = path.join(site, "serve.json");
+    deployedPath = path.join(expectedOutputDir(site), "serve.json");
+  });
+
+  afterAll(() => {
+    fs.rmSync(site, { recursive: true, force: true });
+  });
+
+  const deploy = (args) =>
+    subject({ props: { code: site, region: "cn-hangzhou" } }, args);
+
+  test.each([
+    [
+      "debug",
+      { debug: true },
+      "x-website-fc-serve-version",
+      require("../package.json").version,
+    ],
+    ["custom headers", { headers: { "x-app": "site" } }, "x-app", "site"],
+  ])(
+    "%s preserves routing and existing header rules",
+    async (_, args, key, value) => {
+      const config = {
+        cleanUrls: false,
+        rewrites: [{ source: "/shop/**", destination: "/index.html" }],
+        redirects: [{ source: "/old", destination: "/new", type: 301 }],
+        headers: [
+          {
+            source: "**/*.html",
+            headers: [{ key: "Cache-Control", value: "no-cache" }],
+          },
+          {
+            source: "**/demo.html",
+            headers: [{ key: "X-Page", value: "demo" }],
+          },
+        ],
+      };
+      const original = JSON.stringify(config);
+      fs.writeFileSync(sourcePath, original);
+
+      await deploy(args);
+
+      expect(fs.readFileSync(sourcePath, "utf8")).toBe(original);
+      expect(JSON.parse(fs.readFileSync(deployedPath, "utf8"))).toStrictEqual({
+        ...config,
+        headers: [
+          { source: "**/*", headers: [{ key, value }] },
+          ...config.headers,
+        ],
+      });
+    },
+  );
+
+  test("leaves the file untouched when no headers are injected", async () => {
+    const original = '{ "cleanUrls": false }\n';
+    fs.writeFileSync(sourcePath, original);
+    const { props } = await deploy({ debug: false });
+    expect(fs.readFileSync(deployedPath, "utf8")).toBe(original);
+    expect(props.customRuntimeConfig.args).toStrictEqual(expectedServeArgs);
+  });
+
+  test("injects headers without modifying a symlink target", async () => {
+    const target = path.join(site, "settings.json");
+    const original = '{"cleanUrls":false}';
+    fs.writeFileSync(target, original);
+    fs.rmSync(sourcePath, { force: true });
+    fs.symlinkSync(target, sourcePath, "file");
+    try {
+      await deploy({ debug: true });
+      expect(fs.readFileSync(target, "utf8")).toBe(original);
+      expect(JSON.parse(fs.readFileSync(deployedPath, "utf8"))).toMatchObject({
+        cleanUrls: false,
+        headers: [{ headers: [{ key: "x-website-fc-serve-version" }] }],
+      });
+    } finally {
+      fs.unlinkSync(sourcePath);
+    }
+  });
+
+  test.each([
+    "{",
+    "[]",
+    "null",
+    '{"headers":null}',
+    '{"headers":{}}',
+    '{"headers":[{"source":"**/*","headers":{}}]}',
+    '{"headers":[{"source":"**/*","headers":[{}]}]}',
+  ])(
+    "reports invalid configuration %s without overwriting it",
+    async (original) => {
+      fs.writeFileSync(sourcePath, original);
+      await expect(deploy({ debug: true })).rejects.toThrow(/serve\.json/);
+      expect(fs.readFileSync(deployedPath, "utf8")).toBe(original);
+    },
+  );
+
+  test("keeps an existing global header instead of adding a duplicate", async () => {
+    const original = JSON.stringify({
+      headers: [
+        {
+          source: "**/*",
+          headers: [{ key: "X-Website-FC-Serve-Version", value: "site" }],
+        },
+      ],
+    });
+    fs.writeFileSync(sourcePath, original);
+    await deploy({
+      debug: true,
+      headers: { "x-website-fc-serve-version": "plugin" },
+    });
+    expect(fs.readFileSync(deployedPath, "utf8")).toBe(original);
+  });
+
+  test("serves path-specific headers before plugin defaults regardless of casing", async () => {
+    fs.writeFileSync(
+      sourcePath,
+      JSON.stringify({
+        cleanUrls: false,
+        headers: [
+          {
+            source: "**/demo.*",
+            headers: [{ key: "Cache-Control", value: "no-cache" }],
+          },
+          {
+            source: "**/demo.html",
+            headers: [{ key: "cache-control", value: "no-store" }],
+          },
+        ],
+      }),
+    );
+    const { serverProcess } = await startServe(site, {
+      debug: true,
+      headers: {
+        "cache-control": "max-age=3600",
+        "X-Website-FC-Serve-Version": "custom",
+      },
+    });
+    try {
+      const { res: demo } = await httpGet("http://localhost:9000/demo.html");
+      const { res: index } = await httpGet("http://localhost:9000/index.html");
+      expect(demo.statusCode).toBe(200);
+      expect(demo.headers["cache-control"]).toBe("no-store");
+      expect(index.headers["cache-control"]).toBe("max-age=3600");
+      expect(index.headers["x-website-fc-serve-version"]).toBe("custom");
+    } finally {
+      await stopProcess(serverProcess, 5000);
+    }
+  });
 });

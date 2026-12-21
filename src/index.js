@@ -133,27 +133,61 @@ function buildHeaders(customHeaders, debug) {
     ? [{ key: "x-website-fc-serve-version", value: String(pkg.version) }]
     : [];
   const headers = [...debugHeaders, ...normalizedCustomHeaders];
-  return Array.from(
-    new Map(
-      headers.map((header) => [header.key.toLowerCase(), header]),
-    ).values(),
-  );
+  return new Map(headers.map((header) => [header.key.toLowerCase(), header]));
 }
 
-function writeServeConfig(headers, publicDir) {
-  if (headers.length === 0) {
+function readServeConfig(configPath) {
+  const contents = fs.readFileSync(configPath, "utf8");
+  let config;
+  try {
+    config = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${configPath}: ${error.message}`, {
+      cause: error,
+    });
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`${configPath} must contain a JSON object.`);
+  }
+  if (config.headers !== undefined && !Array.isArray(config.headers)) {
+    throw new Error(`Expected an array of header rules in ${configPath}.`);
+  }
+  return config;
+}
+
+function writeServeConfig(defaults, publicDir) {
+  if (defaults.size === 0) {
     return null;
   }
-  fs.writeFileSync(
-    path.join(publicDir, "serve.json"),
-    JSON.stringify(
-      {
-        headers: [{ source: "**/*", headers }],
-      },
-      null,
-      2,
-    ),
-  );
+  const configPath = path.join(publicDir, "serve.json");
+  const file = fs.lstatSync(configPath, { throwIfNoEntry: false });
+  const config = file ? readServeConfig(configPath) : {};
+  const rules = config.headers ?? [];
+  // serve-handler compares keys case-sensitively. Reuse the first rule's spelling
+  // so adding a default doesn't change the order of overlapping rules.
+  for (const rule of rules.toReversed()) {
+    if (
+      !Array.isArray(rule?.headers) ||
+      rule.headers.some((header) => typeof header?.key !== "string")
+    ) {
+      throw new Error(`Invalid header rule in ${configPath}.`);
+    }
+    for (const { key } of rule.headers) {
+      const name = key.toLowerCase();
+      if (rule.source === "**/*") {
+        defaults.delete(name);
+      } else if (defaults.has(name)) {
+        defaults.get(name).key = key;
+      }
+    }
+  }
+  if (defaults.size > 0) {
+    rules.unshift({ source: "**/*", headers: [...defaults.values()] });
+    config.headers = rules;
+    // cpSync preserves symlinks. Replace the copy without writing through it.
+    if (file?.isSymbolicLink()) fs.unlinkSync(configPath);
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  }
   return "serve.json";
 }
 
@@ -251,14 +285,14 @@ module.exports = async function index(inputs, args, logger) {
 
   preparePublicDir(resolvedCodeUri, index, publicDir);
 
+  const headers = buildHeaders(args?.headers, args?.debug === true);
+  const serveConfigFile = writeServeConfig(headers, publicDir);
+
   const serveVersion = args?.version ?? "latest";
   updateServeVersion(serveVersion, packageJsonPath);
   installDependencies(codeDir);
   logWithPluginTag(logger, "debug", "npm install completed successfully");
 
-  const debug = args?.debug === true;
-  const headers = buildHeaders(args?.headers, debug);
-  const serveConfigFile = writeServeConfig(headers, publicDir);
   const { layers, nodejsVersion } = resolveLayers(inputs?.props);
   const envVars = buildEnvVars(inputs?.props, nodejsVersion);
 
