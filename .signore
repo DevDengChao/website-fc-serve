@@ -11,6 +11,8 @@ package-lock.json
 
 .copilot
 .worktrees/
+.temp/
+.tmp/
 .github
 .idea
 .vscode
@@ -28,3 +30,4 @@ Makefile
 src/code/node_modules/
 src/code/package-lock.json
 src/code/*/
+!src/code/patches/

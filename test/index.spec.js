@@ -167,7 +167,7 @@ test("documentation should use complete-deploy instead of deprecated post-deploy
   expect(readme).toContain("complete-deploy");
 });
 
-test("publish ignore list should exclude local build and dependency artifacts", function () {
+test("publish ignore list excludes generated files but keeps runtime patches", function () {
   const signoreRules = fs
     .readFileSync(path.join(__dirname, "../.signore"), "utf-8")
     .split(/\r?\n/)
@@ -178,10 +178,15 @@ test("publish ignore list should exclude local build and dependency artifacts", 
     expect.arrayContaining([
       "node_modules/",
       ".worktrees/",
+      ".temp/",
+      ".tmp/",
       "src/code/node_modules/",
       "src/code/*/",
       "src/code/package-lock.json",
     ]),
+  );
+  expect(signoreRules.indexOf("!src/code/patches/")).toBeGreaterThan(
+    signoreRules.indexOf("src/code/*/"),
   );
 });
 
